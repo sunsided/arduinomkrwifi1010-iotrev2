@@ -1,7 +1,8 @@
 //! Firmware for the Arduino MKR `WiFi` 1010 on the MKR `IoT` Carrier Rev2.
 //!
 //! Shows the five capacitive touch pads' live state on the carrier's round
-//! display and blinks the MKR's orange LED (D6, `PA20`) as a heartbeat.
+//! display, cycles the carrier's five RGB LEDs around the colour wheel, and
+//! blinks the MKR's orange LED (D6, `PA20`) as a heartbeat.
 //!
 //! The image is linked at `0x2000` to sit behind the Arduino SAM-BA bootloader;
 //! see `memory.x` and `scripts/flash.sh`.
@@ -12,6 +13,7 @@
 #![deny(unsafe_code)]
 
 mod display;
+mod leds;
 mod touch;
 mod ui;
 
@@ -32,10 +34,19 @@ const POLL_PERIOD_MS: u32 = 50;
 /// Polls per heartbeat LED toggle: 10 × 50 ms gives a 1 Hz blink.
 const POLLS_PER_TOGGLE: u32 = 10;
 
+/// Colour-wheel distance between neighbouring RGB LEDs: a fifth of the wheel each.
+const HUE_OFFSETS: [u8; leds::LED_COUNT] = [0, 51, 102, 153, 204];
+
+/// Colour-wheel steps per poll: 256 / 2 × 50 ms cycles the wheel every 6.4 s.
+const HUE_STEP: u8 = 2;
+
+/// RGB LED brightness on the APA102's 0–31 scale; low, as full power is glaring.
+const LED_BRIGHTNESS: u8 = 4;
+
 /// Bytes the display driver batches per SPI write.
 const DISPLAY_BUFFER_BYTES: usize = 512;
 
-/// Brings up clocks, display and touch, then polls the pads forever.
+/// Brings up clocks, display, touch and RGB LEDs, then polls and animates forever.
 ///
 /// `SysTick` is used as a polled delay, so its interrupt must be off.
 ///
@@ -88,14 +99,22 @@ fn main() -> ! {
         pad4: pins.pa05,
     };
     let mut touch = touch::Touch::new(touch_pins, &mut peripherals.pm, &mut clocks);
+    let mut rgb = leds::Leds::new(pins.pb11, pins.pb10);
     let mut previous = None;
     let mut poll = 0_u32;
+    let mut hue = 0_u8;
 
     loop {
         let readings = touch.read();
         ui::draw_pads(&mut screen, &readings, previous.as_ref())
             .expect("drawing to the display succeeds");
         previous = Some(readings);
+
+        rgb.show(
+            &HUE_OFFSETS.map(|offset| leds::wheel(hue.wrapping_add(offset))),
+            LED_BRIGHTNESS,
+        );
+        hue = hue.wrapping_add(HUE_STEP);
 
         if poll.is_multiple_of(POLLS_PER_TOGGLE) {
             toggle(&mut led, poll / POLLS_PER_TOGGLE);
