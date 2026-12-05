@@ -403,6 +403,7 @@ dependencies = [
  "embedded-graphics",
  "embedded-hal-bus",
  "heapless 0.9.4",
+ "micromath",
  "mipidsi",
  "panic-halt",
 ]

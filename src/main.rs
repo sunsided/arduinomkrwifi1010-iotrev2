@@ -1,8 +1,10 @@
 //! Firmware for the Arduino MKR `WiFi` 1010 on the MKR `IoT` Carrier Rev2.
 //!
-//! Shows the five capacitive touch pads' live state on the carrier's round
-//! display, cycles the carrier's five RGB LEDs around the colour wheel, and
-//! blinks the MKR's orange LED (D6, `PA20`) as a heartbeat.
+//! Cycles the carrier's five RGB LEDs around the colour wheel, turning a pad's
+//! LED white while that pad is touched. The round display shows a gradient of
+//! the LED colours, each edge matching the LED next to it, with every pad's
+//! live state drawn beside it; the MKR's orange LED (D6, `PA20`) blinks as a
+//! heartbeat.
 //!
 //! The image is linked at `0x2000` to sit behind the Arduino SAM-BA bootloader;
 //! see `memory.x` and `scripts/flash.sh`.
@@ -28,17 +30,17 @@ use cortex_m as _; // Links the single-core `critical-section` implementation th
 use cortex_m_rt::entry;
 use panic_halt as _;
 
-/// Time between touch polls, in milliseconds.
-const POLL_PERIOD_MS: u32 = 50;
+/// Pause after each frame, in milliseconds; streaming the frame itself takes far longer.
+const POLL_PERIOD_MS: u32 = 5;
 
-/// Polls per heartbeat LED toggle: 10 × 50 ms gives a 1 Hz blink.
-const POLLS_PER_TOGGLE: u32 = 10;
+/// Frames per heartbeat LED toggle; the blink rate follows the frame rate.
+const POLLS_PER_TOGGLE: u32 = 4;
 
 /// Colour-wheel distance between neighbouring RGB LEDs: a fifth of the wheel each.
 const HUE_OFFSETS: [u8; leds::LED_COUNT] = [0, 51, 102, 153, 204];
 
-/// Colour-wheel steps per poll: 256 / 2 × 50 ms cycles the wheel every 6.4 s.
-const HUE_STEP: u8 = 2;
+/// Colour-wheel steps per frame: one full cycle every 64 frames.
+const HUE_STEP: u8 = 4;
 
 /// RGB LED brightness on the APA102's 0–31 scale; low, as full power is glaring.
 const LED_BRIGHTNESS: u8 = 4;
@@ -89,7 +91,6 @@ fn main() -> ! {
         &mut buffer,
         &mut delay,
     );
-    ui::draw_frame(&mut screen).expect("drawing to the display succeeds");
 
     let touch_pins = touch::Pins {
         pad0: pins.pa06,
@@ -100,21 +101,19 @@ fn main() -> ! {
     };
     let mut touch = touch::Touch::new(touch_pins, &mut peripherals.pm, &mut clocks);
     let mut rgb = leds::Leds::new(pins.pb11, pins.pb10);
-    let mut previous = None;
+    let screen_layout = ui::Screen::new();
     let mut poll = 0_u32;
     let mut hue = 0_u8;
 
     loop {
         let readings = touch.read();
-        ui::draw_pads(&mut screen, &readings, previous.as_ref())
-            .expect("drawing to the display succeeds");
-        previous = Some(readings);
-
-        rgb.show(
-            &HUE_OFFSETS.map(|offset| leds::wheel(hue.wrapping_add(offset))),
-            LED_BRIGHTNESS,
-        );
+        let colors = led_colors(hue, &readings);
+        rgb.show(&colors, LED_BRIGHTNESS);
         hue = hue.wrapping_add(HUE_STEP);
+
+        screen_layout
+            .render(&mut screen, &colors, &readings)
+            .expect("drawing to the display succeeds");
 
         if poll.is_multiple_of(POLLS_PER_TOGGLE) {
             toggle(&mut led, poll / POLLS_PER_TOGGLE);
@@ -123,6 +122,21 @@ fn main() -> ! {
         poll = poll.wrapping_add(1);
         delay.delay_ms(POLL_PERIOD_MS);
     }
+}
+
+/// The colour of each RGB LED at wheel position `hue`: white while the pad with
+/// the same index is touched, otherwise its own point on the wheel.
+fn led_colors(
+    hue: u8,
+    readings: &[touch::Reading; touch::PAD_COUNT],
+) -> [leds::Rgb; leds::LED_COUNT] {
+    core::array::from_fn(|led| {
+        if readings[led].touched {
+            leds::Rgb::WHITE
+        } else {
+            leds::wheel(hue.wrapping_add(HUE_OFFSETS[led]))
+        }
+    })
 }
 
 /// Drives `led` high on even `step`s and low on odd ones.

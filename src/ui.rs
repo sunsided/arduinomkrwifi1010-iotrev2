@@ -1,139 +1,205 @@
-//! Screen layout for the touch test: a title and one status row per touch pad.
+//! The screen: a colour gradient that follows the LEDs, with one indicator per
+//! touch pad placed next to the physical pad.
 //!
-//! Each row shows a dot that fills while the pad is touched, followed by the
-//! pad's live reading and its baseline (`T0  412/ 398`). Rows are redrawn only
-//! when their reading changes, and text is drawn over a black background so
-//! old digits never need a separate erase.
+//! The carrier's pads sit on five corners of a hexagon whose top corner is
+//! empty, as seen with the display in its current orientation:
+//!
+//! ```text
+//!          (none)
+//!     04            00
+//!     03            01
+//!           02
+//! ```
+//!
+//! Each indicator is a dot, outlined while idle and filled while the pad is
+//! touched, with the pad's live reading on a small dark chip just inside it.
+//!
+//! Every frame is streamed in a single top-to-bottom pass, each pixel computed
+//! as label, dot or gradient. Nothing is cleared and then redrawn, so the
+//! screen never flashes an intermediate state.
 
-use core::fmt::Write;
+mod gradient;
 
 use embedded_graphics::{
-    mono_font::{MonoTextStyle, MonoTextStyleBuilder, ascii::FONT_10X20},
-    pixelcolor::Rgb565,
+    framebuffer::{Framebuffer, buffer_size},
+    image::GetPixel,
+    mono_font::{MonoTextStyle, ascii::FONT_10X20},
+    pixelcolor::{BinaryColor, Rgb565, raw::BigEndian, raw::RawU1},
     prelude::*,
-    primitives::{Circle, PrimitiveStyle},
-    text::{Alignment, Baseline, Text},
+    text::{Alignment, Baseline, Text, TextStyleBuilder},
 };
 use heapless::String;
+use mipidsi::{interface::Interface, models::ST7789};
 
-use crate::touch::{PAD_COUNT, Reading};
+use self::gradient::{Angles, Colors};
+use crate::{
+    leds::{LED_COUNT, Rgb},
+    touch::{PAD_COUNT, Reading},
+};
 
-/// Vertical position of the first pad row's top edge, in pixels.
-const FIRST_ROW_Y: i32 = 64;
+/// Screen width and height, in pixels.
+const SIZE: u16 = 240;
 
-/// Vertical distance between pad rows, in pixels.
-const ROW_PITCH: i32 = 26;
+/// Centre of each pad's dot, indexed by pad number, 88 px from the screen centre.
+///
+/// Pad 00 sits at 60° clockwise from the top, and each next pad 60° further on.
+const DOT_CENTERS: [(i32, i32); PAD_COUNT] =
+    [(196, 76), (196, 164), (120, 208), (44, 164), (44, 76)];
 
-/// Horizontal position of the touch indicator dots' left edge, in pixels.
-const DOT_X: i32 = 34;
+/// Radius of the indicator dots, in pixels.
+const DOT_RADIUS: i32 = 13;
 
-/// Diameter of the touch indicator dots, in pixels.
-const DOT_DIAMETER: u32 = 16;
+/// Width of an idle dot's outline, in pixels.
+const DOT_OUTLINE: i32 = 3;
 
-/// Horizontal position of the row text's left edge, in pixels.
-const TEXT_X: i32 = 56;
+/// Top-left corner of each pad's reading chip: centred on the dot's angle, 52 px from the screen centre.
+const LABEL_ORIGINS: [(i32, i32); PAD_COUNT] = [
+    (165 - LABEL_W / 2, 94 - LABEL_H / 2),
+    (165 - LABEL_W / 2, 146 - LABEL_H / 2),
+    (120 - LABEL_W / 2, 172 - LABEL_H / 2),
+    (75 - LABEL_W / 2, 146 - LABEL_H / 2),
+    (75 - LABEL_W / 2, 94 - LABEL_H / 2),
+];
+
+/// Reading chip width: four 10-pixel glyphs.
+const LABEL_W: i32 = 40;
+
+/// Reading chip height: one 20-pixel glyph row.
+const LABEL_H: i32 = 20;
+
+/// Bytes of one 1-bit reading chip mask.
+const LABEL_BYTES: usize = buffer_size::<BinaryColor>(40, 20);
+
+/// One reading rendered as a 1-bit glyph mask.
+type LabelMask = Framebuffer<BinaryColor, RawU1, BigEndian, 40, 20, LABEL_BYTES>;
 
 /// Colour of a touched pad's dot.
 const TOUCHED: Rgb565 = Rgb565::CSS_LIME;
 
-/// Colour of the outer ring and the untouched dots' outlines.
-const ACCENT: Rgb565 = Rgb565::CSS_TEAL;
+/// Colour of idle dot outlines and of reading digits.
+const INK: Rgb565 = Rgb565::WHITE;
 
-/// Clears the screen and draws the parts that never change: ring and title.
-///
-/// # Errors
-///
-/// Returns the display's error if any SPI transfer fails.
-pub fn draw_frame<D: DrawTarget<Color = Rgb565>>(target: &mut D) -> Result<(), D::Error> {
-    let center = target.bounding_box().center();
+/// Background of the reading chips, dark so white digits read on any gradient colour.
+const CHIP: Rgb565 = Rgb565::BLACK;
 
-    target.clear(Rgb565::BLACK)?;
-    Circle::with_center(center, 230)
-        .into_styled(PrimitiveStyle::with_stroke(ACCENT, 4))
-        .draw(target)?;
-    Text::with_alignment(
-        "Touch test",
-        Point::new(center.x, 44),
-        MonoTextStyle::new(&FONT_10X20, Rgb565::WHITE),
-        Alignment::Center,
-    )
-    .draw(target)?;
-
-    Ok(())
+/// What is drawn this frame: gradient colours, reading masks and touch states.
+struct Frame<'a> {
+    /// Gradient colours at the grid points.
+    colors: Colors,
+    /// Each pad's reading as a glyph mask, indexed by pad.
+    labels: [LabelMask; PAD_COUNT],
+    /// Each pad's touch state, indexed by pad.
+    readings: &'a [Reading; PAD_COUNT],
 }
 
-/// Redraws the rows whose reading differs from `previous`.
-///
-/// Pass `None` as `previous` to draw every row.
-///
-/// # Errors
-///
-/// Returns the display's error if any SPI transfer fails.
-pub fn draw_pads<D: DrawTarget<Color = Rgb565>>(
-    target: &mut D,
-    readings: &[Reading; PAD_COUNT],
-    previous: Option<&[Reading; PAD_COUNT]>,
-) -> Result<(), D::Error> {
-    for (pad, reading) in readings.iter().enumerate() {
-        if previous.is_some_and(|old| old[pad] == *reading) {
-            continue;
-        }
+/// Long-lived screen state: the gradient geometry, computed once.
+pub struct Screen {
+    /// Angle of every gradient grid point.
+    angles: Angles,
+}
 
-        draw_row(target, pad, reading)?;
+impl Screen {
+    /// Precomputes the gradient geometry.
+    pub fn new() -> Self {
+        Self {
+            angles: Angles::new(),
+        }
     }
 
-    Ok(())
+    /// Draws one complete frame: gradient from `leds`, indicators from `readings`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the display interface's error if an SPI transfer fails.
+    pub fn render<DI, RST>(
+        &self,
+        display: &mut mipidsi::Display<DI, ST7789, RST>,
+        leds: &[Rgb; LED_COUNT],
+        readings: &[Reading; PAD_COUNT],
+    ) -> Result<(), DI::Error>
+    where
+        DI: Interface<Word = u8>,
+        RST: atsamd_hal::ehal::digital::OutputPin,
+    {
+        let frame = Frame {
+            colors: self.angles.colors(leds),
+            labels: readings.map(|reading| label_mask(&reading)),
+            readings,
+        };
+        let pixels = (0..SIZE)
+            .flat_map(|y| (0..SIZE).map(move |x| (x, y)))
+            .map(|(x, y)| frame.pixel(x, y));
+
+        display.set_pixels(0, 0, SIZE - 1, SIZE - 1, pixels)
+    }
 }
 
-/// Draws pad `pad`'s indicator dot and its `raw/baseline` text.
-fn draw_row<D: DrawTarget<Color = Rgb565>>(
-    target: &mut D,
-    pad: usize,
-    reading: &Reading,
-) -> Result<(), D::Error> {
-    let top = FIRST_ROW_Y + ROW_PITCH * i32::try_from(pad).unwrap_or(0);
-    let dot_style = if reading.touched {
-        PrimitiveStyle::with_fill(TOUCHED)
-    } else {
-        PrimitiveStyle::with_stroke(ACCENT, 2)
-    };
+impl Frame<'_> {
+    /// The final colour of pixel (`x`, `y`): reading chip, then dot, then gradient.
+    fn pixel(&self, x: u16, y: u16) -> Rgb565 {
+        let point = (i32::from(x), i32::from(y));
 
-    // Blank the dot first: an outline drawn over a filled dot would leave the fill behind.
-    Circle::new(Point::new(DOT_X, top + 2), DOT_DIAMETER)
-        .into_styled(PrimitiveStyle::with_fill(Rgb565::BLACK))
-        .draw(target)?;
-    Circle::new(Point::new(DOT_X, top + 2), DOT_DIAMETER)
-        .into_styled(dot_style)
-        .draw(target)?;
-    Text::with_baseline(
-        &row_text(pad, reading),
-        Point::new(TEXT_X, top),
-        row_text_style(),
-        Baseline::Top,
-    )
-    .draw(target)?;
+        self.label_pixel(point)
+            .or_else(|| self.dot_pixel(point))
+            .unwrap_or_else(|| self.colors.at(x, y).into())
+    }
 
-    Ok(())
+    /// The reading chip's colour at `point`, if `point` lies on a chip.
+    fn label_pixel(&self, (x, y): (i32, i32)) -> Option<Rgb565> {
+        LABEL_ORIGINS
+            .iter()
+            .zip(&self.labels)
+            .find_map(|(&(left, top), mask)| {
+                let inside =
+                    (left..left + LABEL_W).contains(&x) && (top..top + LABEL_H).contains(&y);
+                let lit = mask.pixel(Point::new(x - left, y - top)) == Some(BinaryColor::On);
+
+                inside.then_some(if lit { INK } else { CHIP })
+            })
+    }
+
+    /// The dot's colour at `point`, if `point` lies on a dot's fill or outline.
+    fn dot_pixel(&self, (x, y): (i32, i32)) -> Option<Rgb565> {
+        DOT_CENTERS
+            .iter()
+            .zip(self.readings)
+            .find_map(|(&(cx, cy), reading)| {
+                let distance_sq = (x - cx).pow(2) + (y - cy).pow(2);
+                let on_disc = distance_sq <= DOT_RADIUS.pow(2);
+                let on_outline = on_disc && distance_sq >= (DOT_RADIUS - DOT_OUTLINE).pow(2);
+
+                if reading.touched && on_disc {
+                    Some(TOUCHED)
+                } else {
+                    on_outline.then_some(INK)
+                }
+            })
+    }
 }
 
-/// Formats a row as `T<pad> <raw>/<baseline>` with fixed-width numbers; `---` marks a timed-out conversion.
-fn row_text(pad: usize, reading: &Reading) -> String<16> {
-    let mut text = String::new();
+/// Renders a reading as four right-aligned digits into a glyph mask; `---` marks a timed-out conversion.
+fn label_mask(reading: &Reading) -> LabelMask {
+    let mut text: String<5> = String::new();
+    let mut mask = LabelMask::new();
+    let style = TextStyleBuilder::new()
+        .alignment(Alignment::Center)
+        .baseline(Baseline::Middle)
+        .build();
 
-    // 16 bytes fit the longest row, `T4 65535/65535`, so formatting cannot fail.
+    // A u16 needs at most 5 bytes, so formatting cannot fail.
     let _ = match reading.raw {
-        Some(raw) => write!(text, "T{pad} {raw:>5}/{:>5}", reading.baseline),
-        None => write!(text, "T{pad}   ---/{:>5}", reading.baseline),
+        Some(raw) => core::fmt::write(&mut text, format_args!("{raw:>4}")),
+        None => core::fmt::write(&mut text, format_args!(" ---")),
     };
 
-    text
-}
+    // Drawing into a framebuffer is infallible.
+    let _ = Text::with_text_style(
+        &text,
+        Point::new(LABEL_W / 2, LABEL_H / 2),
+        MonoTextStyle::new(&FONT_10X20, BinaryColor::On),
+        style,
+    )
+    .draw(&mut mask);
 
-/// White text on black, so each redraw overwrites the previous digits.
-fn row_text_style() -> MonoTextStyle<'static, Rgb565> {
-    MonoTextStyleBuilder::new()
-        .font(&FONT_10X20)
-        .text_color(Rgb565::WHITE)
-        .background_color(Rgb565::BLACK)
-        .build()
+    mask
 }
