@@ -9,7 +9,6 @@ use atsamd_hal::{
     ehal::digital::OutputPin,
     gpio::{PB10, PB11, Pin, PushPullOutput, Reset},
 };
-use embedded_graphics::pixelcolor::Rgb565;
 
 /// Number of LEDs in the chain.
 pub const LED_COUNT: usize = 5;
@@ -41,13 +40,6 @@ impl Rgb {
         g: 255,
         b: 255,
     };
-}
-
-impl From<Rgb> for Rgb565 {
-    /// Drops the low bits of each channel to fit 5-6-5.
-    fn from(color: Rgb) -> Self {
-        Self::new(color.r >> 3, color.g >> 2, color.b >> 3)
-    }
 }
 
 /// The LED chain's data and clock lines.

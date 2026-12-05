@@ -1,10 +1,9 @@
 //! Firmware for the Arduino MKR `WiFi` 1010 on the MKR `IoT` Carrier Rev2.
 //!
-//! Cycles the carrier's five RGB LEDs around the colour wheel, turning a pad's
-//! LED white while that pad is touched. The round display shows a gradient of
-//! the LED colours, each edge matching the LED next to it, with every pad's
-//! live state drawn beside it; the MKR's orange LED (D6, `PA20`) blinks as a
-//! heartbeat.
+//! Plays Mastermind on the carrier's round display, driven by its five touch
+//! pads (see [`PAD_ACTIONS`]). The carrier's RGB LEDs cycle around the colour
+//! wheel, each turning white while the pad next to it is touched, and the MKR's
+//! orange LED (D6, `PA20`) blinks as a heartbeat.
 //!
 //! The image is linked at `0x2000` to sit behind the Arduino SAM-BA bootloader;
 //! see `memory.x` and `scripts/flash.sh`.
@@ -15,6 +14,7 @@
 #![deny(unsafe_code)]
 
 mod display;
+mod game;
 mod leds;
 mod touch;
 mod ui;
@@ -28,19 +28,33 @@ use atsamd_hal::{
 };
 use cortex_m as _; // Links the single-core `critical-section` implementation the HAL needs.
 use cortex_m_rt::entry;
+use embedded_graphics::{pixelcolor::Rgb565, prelude::*};
+use game::{Action, Game};
 use panic_halt as _;
 
-/// Pause after each frame, in milliseconds; streaming the frame itself takes far longer.
-const POLL_PERIOD_MS: u32 = 5;
+/// Time between touch polls, in milliseconds.
+const POLL_PERIOD_MS: u32 = 20;
 
-/// Frames per heartbeat LED toggle; the blink rate follows the frame rate.
-const POLLS_PER_TOGGLE: u32 = 4;
+/// Polls per heartbeat LED toggle: 25 × 20 ms gives a 1 Hz blink.
+const POLLS_PER_TOGGLE: u32 = 25;
+
+/// The game action of each pad, indexed by pad number.
+///
+/// Pads 04 and 00 (upper left and right) pick colours, 03 and 01 (lower left
+/// and right) move the cursor, and 02 (bottom) confirms.
+const PAD_ACTIONS: [Action; touch::PAD_COUNT] = [
+    Action::ToggleRightPair,
+    Action::CursorRight,
+    Action::Confirm,
+    Action::CursorLeft,
+    Action::ToggleLeftPair,
+];
 
 /// Colour-wheel distance between neighbouring RGB LEDs: a fifth of the wheel each.
 const HUE_OFFSETS: [u8; leds::LED_COUNT] = [0, 51, 102, 153, 204];
 
-/// Colour-wheel steps per frame: one full cycle every 64 frames.
-const HUE_STEP: u8 = 4;
+/// Colour-wheel steps per poll: 256 × 20 ms cycles the wheel every 5.1 s.
+const HUE_STEP: u8 = 1;
 
 /// RGB LED brightness on the APA102's 0–31 scale; low, as full power is glaring.
 const LED_BRIGHTNESS: u8 = 4;
@@ -48,7 +62,7 @@ const LED_BRIGHTNESS: u8 = 4;
 /// Bytes the display driver batches per SPI write.
 const DISPLAY_BUFFER_BYTES: usize = 512;
 
-/// Brings up clocks, display, touch and RGB LEDs, then polls and animates forever.
+/// Brings up clocks, display, touch and RGB LEDs, then runs the game forever.
 ///
 /// `SysTick` is used as a polled delay, so its interrupt must be off.
 ///
@@ -101,19 +115,26 @@ fn main() -> ! {
     };
     let mut touch = touch::Touch::new(touch_pins, &mut peripherals.pm, &mut clocks);
     let mut rgb = leds::Leds::new(pins.pb11, pins.pb10);
-    let screen_layout = ui::Screen::new();
+    let mut game = Game::new();
+    screen
+        .clear(Rgb565::BLACK)
+        .expect("drawing to the display succeeds");
+    ui::draw(&mut screen, &game).expect("drawing to the display succeeds");
+
+    let mut held = [false; touch::PAD_COUNT];
+    let mut entropy = 0_u32;
     let mut poll = 0_u32;
     let mut hue = 0_u8;
 
     loop {
         let readings = touch.read();
-        let colors = led_colors(hue, &readings);
-        rgb.show(&colors, LED_BRIGHTNESS);
+        rgb.show(&led_colors(hue, &readings), LED_BRIGHTNESS);
         hue = hue.wrapping_add(HUE_STEP);
+        entropy = stir(entropy, poll, &readings);
 
-        screen_layout
-            .render(&mut screen, &colors, &readings)
-            .expect("drawing to the display succeeds");
+        if apply_presses(&mut game, presses(&readings, &mut held), entropy) {
+            ui::draw(&mut screen, &game).expect("drawing to the display succeeds");
+        }
 
         if poll.is_multiple_of(POLLS_PER_TOGGLE) {
             toggle(&mut led, poll / POLLS_PER_TOGGLE);
@@ -137,6 +158,43 @@ fn led_colors(
             leds::wheel(hue.wrapping_add(HUE_OFFSETS[led]))
         }
     })
+}
+
+/// Pads that went from untouched to touched since the last poll; updates `held`.
+fn presses(
+    readings: &[touch::Reading; touch::PAD_COUNT],
+    held: &mut [bool; touch::PAD_COUNT],
+) -> [bool; touch::PAD_COUNT] {
+    core::array::from_fn(|pad| {
+        let pressed = readings[pad].touched && !held[pad];
+        held[pad] = readings[pad].touched;
+
+        pressed
+    })
+}
+
+/// Feeds each pressed pad's action to `game`. Returns whether the screen needs redrawing.
+fn apply_presses(game: &mut Game, presses: [bool; touch::PAD_COUNT], entropy: u32) -> bool {
+    PAD_ACTIONS
+        .iter()
+        .zip(presses)
+        .filter(|&(_, pressed)| pressed)
+        .fold(false, |changed, (&action, _)| {
+            game.apply(action, entropy) | changed
+        })
+}
+
+/// Mixes the poll counter and the touch readings' noise into `entropy`.
+///
+/// The chip has no random number generator; the poll count at the moment of a
+/// press and the low bits of the touch readings vary enough to seed a game code.
+fn stir(entropy: u32, poll: u32, readings: &[touch::Reading; touch::PAD_COUNT]) -> u32 {
+    readings
+        .iter()
+        .filter_map(|reading| reading.raw)
+        .fold(entropy ^ poll, |mixed, raw| {
+            mixed.rotate_left(5).wrapping_mul(0x9E37_79B9) ^ u32::from(raw)
+        })
 }
 
 /// Drives `led` high on even `step`s and low on odd ones.

@@ -1,205 +1,245 @@
-//! The screen: a colour gradient that follows the LEDs, with one indicator per
-//! touch pad placed next to the physical pad.
-//!
-//! The carrier's pads sit on five corners of a hexagon whose top corner is
-//! empty, as seen with the display in its current orientation:
+//! The Mastermind screen on the round display.
 //!
 //! ```text
-//!          (none)
-//!     04            00
-//!     03            01
-//!           02
+//!          Guess 3/10           status line
+//!      ● ● ● ●   ∙∙            last five guesses, with feedback:
+//!      ● ● ● ●   ∙∙            white = exact, grey = partial
+//!      ────────────
+//!      ○ ● ○ ○                  guess being composed
+//!        ▔                      cursor under the selected peg
 //! ```
 //!
-//! Each indicator is a dot, outlined while idle and filled while the pad is
-//! touched, with the pad's live reading on a small dark chip just inside it.
-//!
-//! Every frame is streamed in a single top-to-bottom pass, each pixel computed
-//! as label, dot or gradient. Nothing is cleared and then redrawn, so the
-//! screen never flashes an intermediate state.
+//! The screen is redrawn only after an input changes the game. Each region is
+//! blanked and redrawn in turn, so a redraw costs a few tens of milliseconds.
 
-mod gradient;
+use core::fmt::Write;
 
 use embedded_graphics::{
-    framebuffer::{Framebuffer, buffer_size},
-    image::GetPixel,
     mono_font::{MonoTextStyle, ascii::FONT_10X20},
-    pixelcolor::{BinaryColor, Rgb565, raw::BigEndian, raw::RawU1},
+    pixelcolor::Rgb565,
     prelude::*,
-    text::{Alignment, Baseline, Text, TextStyleBuilder},
+    primitives::{Circle, Line, PrimitiveStyle, Rectangle},
+    text::{Alignment, Text},
 };
 use heapless::String;
-use mipidsi::{interface::Interface, models::ST7789};
 
-use self::gradient::{Angles, Colors};
-use crate::{
-    leds::{LED_COUNT, Rgb},
-    touch::{PAD_COUNT, Reading},
-};
+use crate::game::{Color, Feedback, Game, MAX_GUESSES, PEGS, Phase};
 
-/// Screen width and height, in pixels.
-const SIZE: u16 = 240;
+/// Guesses shown at once; older ones scroll off the top.
+const VISIBLE_GUESSES: usize = 5;
 
-/// Centre of each pad's dot, indexed by pad number, 88 px from the screen centre.
-///
-/// Pad 00 sits at 60° clockwise from the top, and each next pad 60° further on.
-const DOT_CENTERS: [(i32, i32); PAD_COUNT] =
-    [(196, 76), (196, 164), (120, 208), (44, 164), (44, 76)];
+/// Baseline of the status line, in pixels from the top.
+const STATUS_BASELINE: i32 = 38;
 
-/// Radius of the indicator dots, in pixels.
-const DOT_RADIUS: i32 = 13;
+/// Centre of the first history row, in pixels from the top.
+const FIRST_ROW_Y: i32 = 58;
 
-/// Width of an idle dot's outline, in pixels.
-const DOT_OUTLINE: i32 = 3;
+/// Vertical distance between history rows, in pixels.
+const ROW_PITCH: i32 = 22;
 
-/// Top-left corner of each pad's reading chip: centred on the dot's angle, 52 px from the screen centre.
-const LABEL_ORIGINS: [(i32, i32); PAD_COUNT] = [
-    (165 - LABEL_W / 2, 94 - LABEL_H / 2),
-    (165 - LABEL_W / 2, 146 - LABEL_H / 2),
-    (120 - LABEL_W / 2, 172 - LABEL_H / 2),
-    (75 - LABEL_W / 2, 146 - LABEL_H / 2),
-    (75 - LABEL_W / 2, 94 - LABEL_H / 2),
-];
+/// Height of the divider between history and the current guess, in pixels from the top.
+const DIVIDER_Y: i32 = 168;
 
-/// Reading chip width: four 10-pixel glyphs.
-const LABEL_W: i32 = 40;
+/// Centre of the current-guess row, in pixels from the top.
+const CURRENT_Y: i32 = 186;
 
-/// Reading chip height: one 20-pixel glyph row.
-const LABEL_H: i32 = 20;
+/// Centre of the first peg column, in pixels from the left.
+const FIRST_PEG_X: i32 = 66;
 
-/// Bytes of one 1-bit reading chip mask.
-const LABEL_BYTES: usize = buffer_size::<BinaryColor>(40, 20);
+/// Horizontal distance between peg columns, in pixels.
+const PEG_PITCH: i32 = 24;
 
-/// One reading rendered as a 1-bit glyph mask.
-type LabelMask = Framebuffer<BinaryColor, RawU1, BigEndian, 40, 20, LABEL_BYTES>;
+/// Peg diameter, in pixels.
+const PEG_DIAMETER: u32 = 18;
 
-/// Colour of a touched pad's dot.
-const TOUCHED: Rgb565 = Rgb565::CSS_LIME;
+/// Left edge of the feedback dots' 2×2 block, in pixels.
+const FEEDBACK_X: i32 = 166;
 
-/// Colour of idle dot outlines and of reading digits.
+/// Spacing of the feedback dots within their block, in pixels.
+const FEEDBACK_PITCH: i32 = 9;
+
+/// Feedback dot diameter, in pixels.
+const FEEDBACK_DIAMETER: u32 = 7;
+
+/// Screen background.
+const BACKGROUND: Rgb565 = Rgb565::BLACK;
+
+/// Text, cursor and exact-match feedback colour.
 const INK: Rgb565 = Rgb565::WHITE;
 
-/// Background of the reading chips, dark so white digits read on any gradient colour.
-const CHIP: Rgb565 = Rgb565::BLACK;
+/// Unset pegs, the divider and empty feedback dots.
+const MUTED: Rgb565 = Rgb565::CSS_DIM_GRAY;
 
-/// What is drawn this frame: gradient colours, reading masks and touch states.
-struct Frame<'a> {
-    /// Gradient colours at the grid points.
-    colors: Colors,
-    /// Each pad's reading as a glyph mask, indexed by pad.
-    labels: [LabelMask; PAD_COUNT],
-    /// Each pad's touch state, indexed by pad.
-    readings: &'a [Reading; PAD_COUNT],
+/// Partial-match feedback colour.
+const PARTIAL: Rgb565 = Rgb565::CSS_SILVER;
+
+/// Redraws the whole screen from `game`.
+///
+/// # Errors
+///
+/// Returns the display's error if any SPI transfer fails.
+pub fn draw<D: DrawTarget<Color = Rgb565>>(target: &mut D, game: &Game) -> Result<(), D::Error> {
+    draw_status(target, game)?;
+    draw_history(target, game)?;
+    Line::new(
+        Point::new(FIRST_PEG_X - 16, DIVIDER_Y),
+        Point::new(FEEDBACK_X + 20, DIVIDER_Y),
+    )
+    .into_styled(PrimitiveStyle::with_stroke(MUTED, 1))
+    .draw(target)?;
+    draw_current(target, game)?;
+
+    Ok(())
 }
 
-/// Long-lived screen state: the gradient geometry, computed once.
-pub struct Screen {
-    /// Angle of every gradient grid point.
-    angles: Angles,
-}
+/// Draws the status line: a prompt, the guess count, or the result.
+fn draw_status<D: DrawTarget<Color = Rgb565>>(target: &mut D, game: &Game) -> Result<(), D::Error> {
+    let mut text: String<16> = String::new();
+    let guesses = game.history().len();
 
-impl Screen {
-    /// Precomputes the gradient geometry.
-    pub fn new() -> Self {
-        Self {
-            angles: Angles::new(),
-        }
-    }
-
-    /// Draws one complete frame: gradient from `leds`, indicators from `readings`.
-    ///
-    /// # Errors
-    ///
-    /// Returns the display interface's error if an SPI transfer fails.
-    pub fn render<DI, RST>(
-        &self,
-        display: &mut mipidsi::Display<DI, ST7789, RST>,
-        leds: &[Rgb; LED_COUNT],
-        readings: &[Reading; PAD_COUNT],
-    ) -> Result<(), DI::Error>
-    where
-        DI: Interface<Word = u8>,
-        RST: atsamd_hal::ehal::digital::OutputPin,
-    {
-        let frame = Frame {
-            colors: self.angles.colors(leds),
-            labels: readings.map(|reading| label_mask(&reading)),
-            readings,
-        };
-        let pixels = (0..SIZE)
-            .flat_map(|y| (0..SIZE).map(move |x| (x, y)))
-            .map(|(x, y)| frame.pixel(x, y));
-
-        display.set_pixels(0, 0, SIZE - 1, SIZE - 1, pixels)
-    }
-}
-
-impl Frame<'_> {
-    /// The final colour of pixel (`x`, `y`): reading chip, then dot, then gradient.
-    fn pixel(&self, x: u16, y: u16) -> Rgb565 {
-        let point = (i32::from(x), i32::from(y));
-
-        self.label_pixel(point)
-            .or_else(|| self.dot_pixel(point))
-            .unwrap_or_else(|| self.colors.at(x, y).into())
-    }
-
-    /// The reading chip's colour at `point`, if `point` lies on a chip.
-    fn label_pixel(&self, (x, y): (i32, i32)) -> Option<Rgb565> {
-        LABEL_ORIGINS
-            .iter()
-            .zip(&self.labels)
-            .find_map(|(&(left, top), mask)| {
-                let inside =
-                    (left..left + LABEL_W).contains(&x) && (top..top + LABEL_H).contains(&y);
-                let lit = mask.pixel(Point::new(x - left, y - top)) == Some(BinaryColor::On);
-
-                inside.then_some(if lit { INK } else { CHIP })
-            })
-    }
-
-    /// The dot's colour at `point`, if `point` lies on a dot's fill or outline.
-    fn dot_pixel(&self, (x, y): (i32, i32)) -> Option<Rgb565> {
-        DOT_CENTERS
-            .iter()
-            .zip(self.readings)
-            .find_map(|(&(cx, cy), reading)| {
-                let distance_sq = (x - cx).pow(2) + (y - cy).pow(2);
-                let on_disc = distance_sq <= DOT_RADIUS.pow(2);
-                let on_outline = on_disc && distance_sq >= (DOT_RADIUS - DOT_OUTLINE).pow(2);
-
-                if reading.touched && on_disc {
-                    Some(TOUCHED)
-                } else {
-                    on_outline.then_some(INK)
-                }
-            })
-    }
-}
-
-/// Renders a reading as four right-aligned digits into a glyph mask; `---` marks a timed-out conversion.
-fn label_mask(reading: &Reading) -> LabelMask {
-    let mut text: String<5> = String::new();
-    let mut mask = LabelMask::new();
-    let style = TextStyleBuilder::new()
-        .alignment(Alignment::Center)
-        .baseline(Baseline::Middle)
-        .build();
-
-    // A u16 needs at most 5 bytes, so formatting cannot fail.
-    let _ = match reading.raw {
-        Some(raw) => core::fmt::write(&mut text, format_args!("{raw:>4}")),
-        None => core::fmt::write(&mut text, format_args!(" ---")),
+    // Every message fits the 16-byte buffer, so formatting cannot fail.
+    let _ = match game.phase() {
+        Phase::Ready => write!(text, "Touch to start"),
+        Phase::Playing => write!(text, "Guess {}/{MAX_GUESSES}", guesses + 1),
+        Phase::Won => write!(text, "Solved in {guesses}!"),
+        Phase::Lost => write!(text, "Code was:"),
     };
 
-    // Drawing into a framebuffer is infallible.
-    let _ = Text::with_text_style(
+    blank(
+        target,
+        Rectangle::new(Point::new(40, STATUS_BASELINE - 16), Size::new(160, 22)),
+    )?;
+    Text::with_alignment(
         &text,
-        Point::new(LABEL_W / 2, LABEL_H / 2),
-        MonoTextStyle::new(&FONT_10X20, BinaryColor::On),
-        style,
+        Point::new(120, STATUS_BASELINE),
+        MonoTextStyle::new(&FONT_10X20, INK),
+        Alignment::Center,
     )
-    .draw(&mut mask);
+    .draw(target)?;
 
-    mask
+    Ok(())
+}
+
+/// Draws the most recent [`VISIBLE_GUESSES`] guesses with their feedback.
+fn draw_history<D: DrawTarget<Color = Rgb565>>(
+    target: &mut D,
+    game: &Game,
+) -> Result<(), D::Error> {
+    let history = game.history();
+    let shown = &history[history.len().saturating_sub(VISIBLE_GUESSES)..];
+
+    blank(
+        target,
+        Rectangle::new(Point::new(40, FIRST_ROW_Y - 12), Size::new(160, 112)),
+    )?;
+
+    for (row, guess) in (0..).zip(shown) {
+        let y = FIRST_ROW_Y + ROW_PITCH * row;
+
+        draw_pegs(target, y, guess.pegs.map(Some))?;
+        draw_feedback(target, y, guess.feedback)?;
+    }
+
+    Ok(())
+}
+
+/// Draws the guess being composed with its cursor, or the code once the game is lost.
+fn draw_current<D: DrawTarget<Color = Rgb565>>(
+    target: &mut D,
+    game: &Game,
+) -> Result<(), D::Error> {
+    blank(
+        target,
+        Rectangle::new(Point::new(40, CURRENT_Y - 12), Size::new(160, 30)),
+    )?;
+
+    match game.phase() {
+        Phase::Playing => {
+            draw_pegs(target, CURRENT_Y, game.current())?;
+            draw_cursor(target, game.cursor())
+        }
+        Phase::Lost => draw_pegs(target, CURRENT_Y, game.secret().map(Some)),
+        Phase::Ready | Phase::Won => Ok(()),
+    }
+}
+
+/// Draws a row of pegs centred on `y`; unset pegs are grey outlines.
+fn draw_pegs<D: DrawTarget<Color = Rgb565>>(
+    target: &mut D,
+    y: i32,
+    pegs: [Option<Color>; PEGS],
+) -> Result<(), D::Error> {
+    for (column, peg) in (0..).zip(pegs) {
+        let style = match peg {
+            Some(color) => PrimitiveStyle::with_fill(peg_color(color)),
+            None => PrimitiveStyle::with_stroke(MUTED, 2),
+        };
+
+        Circle::with_center(
+            Point::new(FIRST_PEG_X + PEG_PITCH * column, y),
+            PEG_DIAMETER,
+        )
+        .into_styled(style)
+        .draw(target)?;
+    }
+
+    Ok(())
+}
+
+/// Draws a 2×2 block of feedback dots centred on `y`: exact first, then partial, then empty.
+fn draw_feedback<D: DrawTarget<Color = Rgb565>>(
+    target: &mut D,
+    y: i32,
+    feedback: Feedback,
+) -> Result<(), D::Error> {
+    let exact = usize::from(feedback.exact);
+    let partial = usize::from(feedback.partial);
+
+    for (dot, offset) in [(0, 0), (1, 0), (0, 1), (1, 1)].into_iter().enumerate() {
+        let style = if dot < exact {
+            PrimitiveStyle::with_fill(INK)
+        } else if dot < exact + partial {
+            PrimitiveStyle::with_fill(PARTIAL)
+        } else {
+            PrimitiveStyle::with_stroke(MUTED, 1)
+        };
+        let center = Point::new(
+            FEEDBACK_X + FEEDBACK_PITCH * offset.0,
+            y - FEEDBACK_PITCH / 2 + FEEDBACK_PITCH * offset.1,
+        );
+
+        Circle::with_center(center, FEEDBACK_DIAMETER)
+            .into_styled(style)
+            .draw(target)?;
+    }
+
+    Ok(())
+}
+
+/// Underlines the peg at index `cursor` in the current-guess row.
+fn draw_cursor<D: DrawTarget<Color = Rgb565>>(
+    target: &mut D,
+    cursor: usize,
+) -> Result<(), D::Error> {
+    let x = FIRST_PEG_X + PEG_PITCH * i32::try_from(cursor).unwrap_or(0);
+    let y = CURRENT_Y + 14;
+
+    Line::new(Point::new(x - 8, y), Point::new(x + 8, y))
+        .into_styled(PrimitiveStyle::with_stroke(INK, 3))
+        .draw(target)
+}
+
+/// Fills `area` with the background colour.
+fn blank<D: DrawTarget<Color = Rgb565>>(target: &mut D, area: Rectangle) -> Result<(), D::Error> {
+    target.fill_solid(&area, BACKGROUND)
+}
+
+/// The screen colour of a peg.
+fn peg_color(color: Color) -> Rgb565 {
+    match color {
+        Color::Red => Rgb565::CSS_RED,
+        Color::Yellow => Rgb565::CSS_YELLOW,
+        Color::Blue => Rgb565::CSS_DODGER_BLUE,
+        Color::Green => Rgb565::CSS_LIME,
+    }
 }
