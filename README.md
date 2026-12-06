@@ -1,20 +1,27 @@
-# Mastermind on the MKR IoT Carrier Rev2
+# Touch games on the MKR IoT Carrier Rev2
 
 Bare-metal Rust firmware for an Arduino MKR WiFi 1010 (ATSAMD21G18A) on the
-Arduino MKR IoT Carrier Rev2. It plays Mastermind on the carrier's round
-display using its five capacitive touch pads, while the carrier's RGB LEDs
-cycle through the colour wheel.
+Arduino MKR IoT Carrier Rev2. It plays two games on the carrier's round
+display using its five capacitive touch pads and five RGB LEDs.
 
-![Mastermind on the round display](docs/mastermind.png)
+| Mastermind | Color Rush |
+|------------|------------|
+| ![Mastermind on the round display](docs/mastermind.png) | ![Color Rush on the round display](docs/color-rush.png) |
 
-*Rendered from the firmware's own `src/ui.rs` and `src/game.rs` with
+*Rendered from the firmware's own game and screen modules with
 `embedded-graphics-simulator` (see `tools/screenshot`).*
 
-## Playing
+## Menu
+
+After reset, the menu names each game next to the pad that starts it: upper
+left (04) for Mastermind, upper right (00) for Color Rush. Keep fingers off the
+pads for the first second after reset while they calibrate. When a game is
+over, either upper pad returns to the menu.
+
+## Mastermind
 
 Guess a hidden code of four pegs in four colours (repeats allowed) within ten
-tries. Touch any pad to start; keep fingers off the pads for the first second
-after reset while they calibrate.
+tries.
 
 | Pad | Position    | Action                                        |
 |-----|-------------|-----------------------------------------------|
@@ -26,6 +33,15 @@ after reset while they calibrate.
 
 After each guess, a white dot marks a peg of the right colour in the right
 place, a grey dot one of a right colour in the wrong place.
+
+## Color Rush
+
+Each pad's LED shows a colour; press the pad whose colour fills the screen.
+The round starts with 10 s on the clock. A correct press scores a point and
+adds time (1.5 s at first, shrinking to 0.4 s as the score rises, capped at
+10 s on the clock); a wrong press costs 1 s. Every three points the colours
+move to other pads. When the clock runs out, the bottom pad plays again. The
+best score is kept until reset.
 
 ## Building and flashing
 
@@ -63,4 +79,4 @@ cd tools/screenshot
 cargo run --release --target x86_64-unknown-linux-gnu
 ```
 
-writes `docs/mastermind.png`.
+writes `docs/mastermind.png` and `docs/color-rush.png`.

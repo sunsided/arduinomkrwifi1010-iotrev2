@@ -23,7 +23,7 @@ use embedded_graphics::{
 };
 use heapless::String;
 
-use crate::game::{Color, Feedback, Game, MAX_GUESSES, PEGS, Phase};
+use super::{Color, Feedback, Game, MAX_GUESSES, PEGS, Phase};
 
 /// Guesses shown at once; older ones scroll off the top.
 const VISIBLE_GUESSES: usize = 5;

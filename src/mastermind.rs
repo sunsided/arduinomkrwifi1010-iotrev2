@@ -16,7 +16,11 @@
 //!     Lost --> Playing: confirm (new code)
 //! ```
 
+pub mod screen;
+
 use heapless::Vec;
+
+use crate::rng::XorShift;
 
 /// Pegs in the code and in every guess.
 pub const PEGS: usize = 4;
@@ -278,23 +282,3 @@ const _: () = {
     let extra_guess_repeat = score([R, Y, B, B], [B, B, B, R]);
     assert!(extra_guess_repeat.exact == 1 && extra_guess_repeat.partial == 2);
 };
-
-/// Xorshift32 pseudo-random generator; plenty for drawing a game code.
-struct XorShift(u32);
-
-impl XorShift {
-    /// Seeds the generator; a zero seed, which would stick at zero, is replaced.
-    fn new(seed: u32) -> Self {
-        Self(if seed == 0 { 0x9E37_79B9 } else { seed })
-    }
-
-    /// A value below `bound`, which must be non-zero and well below 2³².
-    fn below(&mut self, bound: usize) -> usize {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 17;
-        self.0 ^= self.0 << 5;
-
-        // u32 always fits usize on this 32-bit target.
-        usize::try_from(self.0).unwrap_or(0) % bound
-    }
-}
